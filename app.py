@@ -1,0 +1,347 @@
+import argparse
+import json
+import math
+import re
+import shutil
+from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Lock, Thread
+from uuid import uuid4
+
+import duckdb
+from flask import Flask, abort, jsonify, request
+
+
+app = Flask(__name__, static_folder="static")
+app.config["TRUSTED_HOSTS"] = ["127.0.0.1", "localhost"]
+PAGE_SIZE = 200
+FORMATS = {".csv": "read_csv", ".parquet": "read_parquet"}
+FILTER_OPERATORS = {"=", ">", "<", ">=", "<=", "!="}
+NUMERIC = {
+    "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT",
+    "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT", "FLOAT", "DOUBLE",
+}
+workspace = TemporaryDirectory(prefix="data-opener-")
+lock = Lock()
+dataset = None
+job = None
+
+
+def identifier(name):
+    return '"' + name.replace('"', '""') + '"'
+
+
+@contextmanager
+def connection():
+    with TemporaryDirectory(dir=workspace.name, prefix="query-") as scratch:
+        with duckdb.connect(config={
+            "threads": "2",
+            "memory_limit": "512MB",
+            "temp_directory": scratch,
+            "preserve_insertion_order": "true",
+            "autoinstall_known_extensions": "false",
+            "autoload_known_extensions": "false",
+        }) as conn:
+            yield conn
+
+
+def relation(conn, path, predicate="", parameters=()):
+    reader = FORMATS[path.suffix.lower()]
+    return conn.sql(f"SELECT * FROM {reader}(?){predicate}", params=[str(path), *parameters])
+
+
+def checked_path(raw_path):
+    requested = Path(raw_path).expanduser()
+    if not requested.is_absolute():
+        raise ValueError("Enter an absolute path, such as ~/Downloads/data.csv.")
+    if requested.suffix.lower() not in FORMATS:
+        raise ValueError("Choose a CSV or Parquet file.")
+    path = requested.resolve(strict=True)
+    if not path.is_file():
+        raise ValueError("Choose a regular file.")
+    if path.suffix.lower() != requested.suffix.lower():
+        raise ValueError("The linked file and its target must have the same file extension.")
+    if any(char in str(path) for char in "*?["):
+        raise ValueError("For paths containing *, ? or [, use the file picker.")
+    return path
+
+
+def json_cell(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if type(value) is int and abs(value) > 2**53 - 1:
+        return str(value)
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (dict, list, tuple)):
+        return json.dumps(value, default=str, ensure_ascii=False)
+    return str(value)
+
+
+def selected_rows(conn, source, options):
+    filters = options.get("filters", options.get("filter"))
+    if isinstance(filters, dict):
+        filters = [filters]
+    conditions, parameters = [], []
+    for active in filters or []:
+        condition, values = filter_predicate(conn, source["columns"], active)
+        conditions.append(f"({condition})")
+        parameters.extend(values)
+    predicate = " WHERE " + " AND ".join(conditions) if conditions else ""
+    return relation(conn, source["path"], predicate, parameters)
+
+
+def filter_predicate(conn, columns, active):
+    index, value = active.get("column"), active.get("value")
+    operator = active.get("operator", "=")
+    if type(index) is not int or not 0 <= index < len(columns):
+        raise ValueError("Choose a column to filter.")
+    if not isinstance(value, str):
+        raise ValueError("Enter a filter value.")
+    if not isinstance(operator, str) or operator not in FILTER_OPERATORS:
+        raise ValueError("Choose a valid comparison operator.")
+    column = columns[index]
+    name = identifier(column["name"])
+    if column["type"] == "VARCHAR":
+        return f"{name} {operator} ?", [value]
+    # DuckDB supplies the type through its own schema, never through the request.
+    kind = column["type"]
+    if kind.split("(")[0] not in NUMERIC | {
+        "DECIMAL", "BOOLEAN", "DATE", "TIME", "TIME WITH TIME ZONE",
+        "TIMESTAMP", "TIMESTAMP_NS", "TIMESTAMP_MS", "TIMESTAMP_S",
+        "TIMESTAMP WITH TIME ZONE", "UUID", "INTERVAL",
+    }:
+        raise ValueError(f"Filtering is unavailable for {kind} columns.")
+    if kind in NUMERIC - {"FLOAT", "DOUBLE"} and not re.fullmatch(r"[+-]?[0-9]+", value.strip()):
+        raise ValueError(f"Enter a whole number for this {kind} column.")
+    try:
+        parsed = conn.execute(f"SELECT CAST(? AS {kind})", [value]).fetchone()[0]
+        threshold = Decimal(value.strip()) if kind.startswith("DECIMAL") else parsed
+    except (duckdb.ConversionException, InvalidOperation):
+        raise ValueError(f"Enter a value that can be read as {kind}.") from None
+    if kind in {"FLOAT", "DOUBLE"}:
+        if math.isnan(parsed):
+            return "false", []
+        return f"{name} {operator} CAST(? AS {kind}) AND NOT isnan({name})", [value]
+    if kind.startswith("DECIMAL") and parsed != threshold:
+        # A threshold between two representable decimals can include the
+        # rounded boundary only on the side that contains it.
+        if operator == "=":
+            return "false", []
+        if operator == "!=":
+            return f"{name} IS NOT NULL", []
+        if parsed < threshold:
+            operator = "<=" if operator.startswith("<") else ">"
+        else:
+            operator = "<" if operator.startswith("<") else ">="
+    return f"{name} {operator} CAST(? AS {kind})", [value]
+
+
+def non_null_expression(column):
+    name = identifier(column["name"])
+    if column["type"] in {"FLOAT", "DOUBLE"}:
+        return f"CASE WHEN NOT isnan({name}) THEN {name} END"
+    return name
+
+
+def run_query(conn, source, options):
+    rows = selected_rows(conn, source, options)
+    action = options["action"]
+    if action == "preview":
+        start, count = options["offset"], options["count"]
+        limit = min(count - start, PAGE_SIZE)
+        lookahead = int(start + limit < count)
+        result = rows.limit(limit + lookahead, offset=start).fetchall()
+        return {"rows": [[json_cell(cell) for cell in row] for row in result[:limit]],
+                "has_more": len(result) > limit}
+
+    columns = source["columns"]
+    if action == "info":
+        if options.get("count_only") is True:
+            return {"row_count": str(rows.aggregate("count(*)").fetchone()[0])}
+        counts = rows.aggregate(", ".join(
+            ["count(*)"] + [f"count({non_null_expression(col)})" for col in columns],
+        )).fetchone()
+        return {"row_count": str(counts[0]), "non_null": [str(n) for n in counts[1:]]}
+
+    numeric = [col for col in columns if col["type"].split("(")[0] in NUMERIC | {"DECIMAL"}]
+    if not numeric:
+        return {"summary": []}
+    expressions = []
+    for column in numeric:
+        # Ignore floating NaNs, as pandas does. Casting the quantile input to
+        # DOUBLE allows interpolated quartiles for fixed-scale decimals.
+        value = non_null_expression(column)
+        expressions.extend([
+            f"count({value})", f"avg({value})",
+            f"CASE WHEN bool_and(isfinite(CAST({value} AS DOUBLE))) THEN "
+            f"stddev_samp(CASE WHEN isfinite(CAST({value} AS DOUBLE)) THEN {value} END) END",
+            f"min({value})", f"quantile_cont(CAST({value} AS DOUBLE), 0.25)",
+            f"quantile_cont(CAST({value} AS DOUBLE), 0.50)",
+            f"quantile_cont(CAST({value} AS DOUBLE), 0.75)", f"max({value})",
+        ])
+    result = rows.aggregate(", ".join(expressions)).fetchone()
+    return {"summary": [
+        {"name": column["name"], "values": [json_cell(value) for value in result[i * 8:i * 8 + 8]]}
+        for i, column in enumerate(numeric)
+    ]}
+
+
+@app.before_request
+def protect_local_api():
+    # A custom header makes cross-origin browser requests require a CORS
+    # preflight. This server grants no cross-origin access.
+    if request.path.startswith("/api/") and request.headers.get("X-Data-Opener") != "1":
+        abort(403)
+
+
+@app.errorhandler(ValueError)
+@app.errorhandler(OSError)
+@app.errorhandler(duckdb.Error)
+def file_error(error):
+    return jsonify(error=str(error)), 400
+
+
+@app.get("/")
+def index():
+    return app.send_static_file("index.html")
+
+
+def discard(source):
+    if source and source["temporary"]:
+        source["path"].unlink(missing_ok=True)
+
+
+@app.post("/api/open")
+def open_file():
+    with lock:
+        if job and job["state"] == "running":
+            return jsonify(error="Cancel the current operation before opening another file."), 409
+        payload = request.get_json()
+        if not isinstance(payload, dict):
+            raise ValueError("Provide a file path or file name.")
+        raw_path = payload.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("Enter a file path.")
+        path = checked_path(raw_path)
+        return install_dataset(path, path.name, temporary=False)
+
+
+@app.put("/api/upload")
+def upload_file():
+    with lock:
+        if job and job["state"] == "running":
+            return jsonify(error="Cancel the current operation before opening another file."), 409
+        name = request.args.get("name", "")
+        suffix = Path(name).suffix.lower()
+        if suffix not in FORMATS:
+            raise ValueError("Choose a CSV or Parquet file.")
+        path = Path(workspace.name) / (uuid4().hex + suffix)
+        try:
+            with path.open("xb") as target:
+                shutil.copyfileobj(request.stream, target, length=1024 * 1024)
+            if not path.stat().st_size:
+                raise ValueError("This file is empty.")
+            return install_dataset(path, name, temporary=True)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+
+
+def install_dataset(path, name, temporary):
+    global dataset, job
+    with connection() as conn:
+        rows = relation(conn, path)
+        columns = [{"name": label, "type": str(kind)} for label, kind in zip(rows.columns, rows.types)]
+    size = path.stat().st_size
+    discard(dataset)
+    dataset = {"id": uuid4().hex, "path": path, "temporary": temporary, "columns": columns}
+    job = None
+    return jsonify(id=dataset["id"], name=name, size=size, columns=columns)
+
+
+@app.delete("/api/dataset/<dataset_id>")
+def close_file(dataset_id):
+    global dataset, job
+    with lock:
+        if dataset and dataset["id"] == dataset_id:
+            if job and job["state"] == "running":
+                return jsonify(error="Cancel the current operation before closing the file."), 409
+            discard(dataset)
+            dataset = job = None
+    return "", 204
+
+
+def work(task, source, options):
+    try:
+        with connection() as conn:
+            with lock:
+                task["conn"] = conn
+                cancelled = task["cancelled"]
+            try:
+                result = None if cancelled else run_query(conn, source, options)
+            finally:
+                with lock:
+                    task["conn"] = None
+        outcome = {"state": "done", "result": result}
+    except (ValueError, OSError, duckdb.Error) as error:
+        outcome = {"state": "error", "error": str(error)}
+    except Exception:
+        app.logger.exception("Query failed")
+        outcome = {"state": "error", "error": "The operation could not be completed."}
+    with lock:
+        task.update({"state": "cancelled"} if task["cancelled"] else outcome)
+
+
+@app.post("/api/jobs")
+def start_job():
+    global job
+    options = request.get_json()
+    if not isinstance(options, dict) or options.get("action") not in ("preview", "info", "describe"):
+        raise ValueError("Choose a valid operation.")
+    if options.get("filter") is not None and not isinstance(options["filter"], (dict, list)):
+        raise ValueError("Provide a valid filter.")
+    filters = options.get("filters", options.get("filter"))
+    if "filters" in options or isinstance(filters, list):
+        if not isinstance(filters, list) or not all(isinstance(item, dict) for item in filters):
+            raise ValueError("Provide a list of valid filters.")
+    if options["action"] == "preview":
+        offset, count = options.get("offset"), options.get("count")
+        if type(offset) is not int or type(count) is not int or not 0 <= offset < count < 2**53:
+            raise ValueError("Choose a valid preview page.")
+    with lock:
+        if not dataset or options.get("dataset") != dataset["id"]:
+            return jsonify(error="This file is closed. Open it again."), 409
+        if job and job["state"] == "running":
+            return jsonify(error="An operation is already running."), 409
+        job = {"id": uuid4().hex, "state": "running", "conn": None, "cancelled": False}
+        Thread(target=work, args=(job, dataset, options)).start()
+        return jsonify(id=job["id"]), 202
+
+
+@app.route("/api/jobs/<job_id>", methods=["GET", "DELETE"])
+def get_job(job_id):
+    with lock:
+        if not job or job["id"] != job_id:
+            return jsonify(error="This operation has expired."), 404
+        if request.method == "DELETE":
+            if job["state"] == "running":
+                job["cancelled"] = True
+                if job["conn"] is not None:
+                    job["conn"].interrupt()
+            return "", 204
+        response = {key: job[key] for key in ("state", "result", "error") if key in job}
+        if job["conn"] is not None and not job["cancelled"]:
+            progress = job["conn"].query_progress()
+            if 0 <= progress <= 100:
+                response["progress"] = progress
+        return jsonify(response)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Open a local CSV or Parquet file in your browser.")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    app.run(host="127.0.0.1", port=args.port, threaded=True)

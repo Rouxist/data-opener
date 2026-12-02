@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Data Opener</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="app-header">
+    <h1>Data Opener</h1>
+  </header>
+  <main id="main">
+    <div id="operation" class="operation" hidden>
+      <div>
+        <span id="operation-label" role="status"></span>
+        <progress id="progress" aria-label="Operation progress"></progress>
+      </div>
+      <button id="cancel" type="button">Cancel</button>
+    </div>
+    <p id="error" role="alert" hidden></p>
+    <section id="welcome" aria-labelledby="welcome-title">
+      <h2 id="welcome-title">Open a dataset</h2>
+      <p class="muted">Preview rows, inspect columns, and filter local CSV and Parquet files.</p>
+      <form id="path-form">
+        <label for="path">Absolute file path</label>
+        <div class="input-group">
+          <input id="path" placeholder="~/Downloads/data.parquet" required>
+          <button class="primary">Open</button>
+        </div>
+        <p class="muted">Read large files in place, without making a temporary copy.</p>
+      </form>
+      <div id="drop-zone">
+        <div class="file-icon" aria-hidden="true"><span></span></div>
+        <strong>Drop a file here</strong>
+        <span class="muted">.csv or .parquet</span>
+        <button id="choose-file" class="primary" type="button">Choose file</button>
+        <input id="file-input" type="file" accept=".csv,.parquet" hidden>
+      </div>
+    </section>
+
+    <section id="viewer" aria-labelledby="filename" hidden>
+      <div class="file-header">
+        <div class="file-meta">
+          <h2 id="filename" tabindex="-1"></h2>
+          <p id="file-meta" class="muted"></p>
+        </div>
+        <button id="close-file" type="button">Close file</button>
+      </div>
+      <form id="filter-form" aria-label="Filter dataset">
+        <div id="filter-rows"></div>
+        <div class="filter-actions">
+          <button id="add-filter" type="button">Add filter</button>
+          <button class="primary">Apply filters</button>
+          <button id="clear-filter" type="button">Clear</button>
+          <span id="filter-match" class="muted" hidden>Match all conditions</span>
+        </div>
+      </form>
+      <template id="filter-template">
+        <div class="filter-row" role="group">
+          <div class="field">
+            <label>Filter column</label>
+            <div class="select-field">
+              <select name="column" required></select>
+            </div>
+          </div>
+          <div class="field operator-field">
+            <label>Operator</label>
+            <div class="select-field">
+              <select name="operator">
+                <option value="=" aria-label="Equal to">=</option>
+                <option value="&gt;" aria-label="Greater than">&gt;</option>
+                <option value="&lt;" aria-label="Less than">&lt;</option>
+                <option value="&gt;=" aria-label="Greater than or equal to">≥</option>
+                <option value="&lt;=" aria-label="Less than or equal to">≤</option>
+                <option value="!=" aria-label="Not equal to">≠</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label>Value</label>
+            <input name="value" placeholder="Enter a value" autocomplete="off">
+          </div>
+          <button class="remove-filter" type="button">Remove</button>
+        </div>
+      </template>
+      <p id="filter-scope" class="scope" hidden>
+        <span id="filter-summary"></span>
+        <strong id="matched-count" role="status"></strong>
+      </p>
+      <nav id="tabs" aria-label="Dataset views">
+        <button type="button" data-tab="preview" aria-current="true">Preview</button>
+        <button type="button" data-tab="info">Info</button>
+        <button type="button" data-tab="describe">Describe</button>
+      </nav>
+      <section id="preview" class="panel" aria-label="Preview">
+        <div class="toolbar">
+          <form id="row-form" aria-label="Preview size">
+            <label for="row-count">First</label>
+            <input id="row-count" type="number" min="1" step="1" value="20" required>
+            <button class="compact">Show rows</button>
+          </form>
+          <div id="presets" class="input-group" aria-label="Preview size shortcuts">
+            <button type="button" class="compact" data-rows="5">5</button>
+            <button type="button" class="compact" data-rows="10">10</button>
+            <button type="button" class="compact" data-rows="15">15</button>
+            <button type="button" class="compact" data-rows="20">20</button>
+          </div>
+        </div>
+        <div id="preview-table"></div>
+        <div id="pagination" class="toolbar" hidden>
+          <span id="row-range" class="muted"></span>
+          <div class="input-group">
+            <button id="previous" type="button">Previous</button>
+            <button id="next" type="button">Next</button>
+          </div>
+        </div>
+      </section>
+      <section id="info" class="panel" aria-label="Info" hidden>
+        <div class="toolbar">
+          <input id="column-search" type="search" aria-label="Search columns" placeholder="Search columns">
+          <button id="copy-columns" type="button">Copy as Python list</button>
+        </div>
+        <div class="toolbar">
+          <span id="count-label" class="muted">Count rows and non-null values on demand.</span>
+          <button id="run-info" type="button" class="primary">Calculate counts</button>
+        </div>
+        <div id="info-table"></div>
+      </section>
+      <section id="describe" class="panel" aria-label="Describe" hidden>
+        <div class="toolbar">
+          <span class="muted">Summary statistics for numeric columns.</span>
+          <button id="run-describe" type="button" class="primary">Calculate summary</button>
+        </div>
+        <div id="describe-table"></div>
+      </section>
+    </section>
+    <p id="notice" class="sr-only" role="status"></p>
+  </main>
+</body>
+</html>
