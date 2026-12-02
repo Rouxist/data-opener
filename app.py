@@ -25,8 +25,8 @@ NUMERIC = {
 }
 workspace = TemporaryDirectory(prefix="data-opener-")
 lock = Lock()
-dataset = None
-job = None
+datasets = {}
+jobs = {}
 
 
 def identifier(name):
@@ -216,62 +216,66 @@ def discard(source):
 
 @app.post("/api/open")
 def open_file():
-    with lock:
-        if job and job["state"] == "running":
-            return jsonify(error="Cancel the current operation before opening another file."), 409
-        payload = request.get_json()
-        if not isinstance(payload, dict):
-            raise ValueError("Provide a file path or file name.")
-        raw_path = payload.get("path")
-        if not isinstance(raw_path, str) or not raw_path.strip():
-            raise ValueError("Enter a file path.")
-        path = checked_path(raw_path)
-        return install_dataset(path, path.name, temporary=False)
+    payload = request.get_json()
+    if not isinstance(payload, dict):
+        raise ValueError("Provide a file path or file name.")
+    raw_path = payload.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError("Enter a file path.")
+    path = checked_path(raw_path)
+    return install_dataset(path, path.name, temporary=False)
 
 
 @app.put("/api/upload")
 def upload_file():
-    with lock:
-        if job and job["state"] == "running":
-            return jsonify(error="Cancel the current operation before opening another file."), 409
-        name = request.args.get("name", "")
-        suffix = Path(name).suffix.lower()
-        if suffix not in FORMATS:
-            raise ValueError("Choose a CSV or Parquet file.")
-        path = Path(workspace.name) / (uuid4().hex + suffix)
-        try:
-            with path.open("xb") as target:
-                shutil.copyfileobj(request.stream, target, length=1024 * 1024)
-            if not path.stat().st_size:
-                raise ValueError("This file is empty.")
-            return install_dataset(path, name, temporary=True)
-        except BaseException:
-            path.unlink(missing_ok=True)
-            raise
+    name = request.args.get("name", "")
+    suffix = Path(name).suffix.lower()
+    if suffix not in FORMATS:
+        raise ValueError("Choose a CSV or Parquet file.")
+    path = Path(workspace.name) / (uuid4().hex + suffix)
+    try:
+        with path.open("xb") as target:
+            shutil.copyfileobj(request.stream, target, length=1024 * 1024)
+        if not path.stat().st_size:
+            raise ValueError("This file is empty.")
+        return install_dataset(path, name, temporary=True)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
 
 
 def install_dataset(path, name, temporary):
-    global dataset, job
     with connection() as conn:
         rows = relation(conn, path)
         columns = [{"name": label, "type": str(kind)} for label, kind in zip(rows.columns, rows.types)]
     size = path.stat().st_size
-    discard(dataset)
-    dataset = {"id": uuid4().hex, "path": path, "temporary": temporary, "columns": columns}
-    job = None
-    return jsonify(id=dataset["id"], name=name, size=size, columns=columns)
+    dataset_id = uuid4().hex
+    with lock:
+        datasets[dataset_id] = {"path": path, "temporary": temporary, "columns": columns, "job": None}
+    return jsonify(id=dataset_id, name=name, size=size, columns=columns, multiple_datasets=True)
 
 
 @app.delete("/api/dataset/<dataset_id>")
 def close_file(dataset_id):
-    global dataset, job
     with lock:
-        if dataset and dataset["id"] == dataset_id:
-            if job and job["state"] == "running":
-                return jsonify(error="Cancel the current operation before closing the file."), 409
-            discard(dataset)
-            dataset = job = None
+        source = datasets.get(dataset_id)
+        if source is None:
+            return "", 204
+        task = jobs.get(source["job"])
+        if task and task["state"] == "running":
+            task["discard_source"] = True
+            cancel_job(task)
+        else:
+            discard(source)
+        datasets.pop(dataset_id)
+        jobs.pop(source["job"], None)
     return "", 204
+
+
+def cancel_job(task):
+    task["cancelled"] = True
+    if task["conn"] is not None:
+        task["conn"].interrupt()
 
 
 def work(task, source, options):
@@ -293,11 +297,15 @@ def work(task, source, options):
         outcome = {"state": "error", "error": "The operation could not be completed."}
     with lock:
         task.update({"state": "cancelled"} if task["cancelled"] else outcome)
+        if task.get("discard_source"):
+            try:
+                discard(source)
+            except OSError:
+                app.logger.exception("Could not remove the temporary dataset")
 
 
 @app.post("/api/jobs")
 def start_job():
-    global job
     options = request.get_json()
     if not isinstance(options, dict) or options.get("action") not in ("preview", "info", "describe"):
         raise ValueError("Choose a valid operation.")
@@ -312,25 +320,31 @@ def start_job():
         if type(offset) is not int or type(count) is not int or not 0 <= offset < count < 2**53:
             raise ValueError("Choose a valid preview page.")
     with lock:
-        if not dataset or options.get("dataset") != dataset["id"]:
+        dataset_id = options.get("dataset")
+        source = datasets.get(dataset_id) if isinstance(dataset_id, str) else None
+        if source is None:
             return jsonify(error="This file is closed. Open it again."), 409
-        if job and job["state"] == "running":
+        previous = jobs.get(source["job"])
+        if previous and previous["state"] == "running":
             return jsonify(error="An operation is already running."), 409
-        job = {"id": uuid4().hex, "state": "running", "conn": None, "cancelled": False}
-        Thread(target=work, args=(job, dataset, options)).start()
-        return jsonify(id=job["id"]), 202
+        job_id = uuid4().hex
+        task = {"state": "running", "conn": None, "cancelled": False}
+        Thread(target=work, args=(task, source, options)).start()
+        jobs.pop(source["job"], None)
+        jobs[job_id] = task
+        source["job"] = job_id
+        return jsonify(id=job_id), 202
 
 
 @app.route("/api/jobs/<job_id>", methods=["GET", "DELETE"])
 def get_job(job_id):
     with lock:
-        if not job or job["id"] != job_id:
+        job = jobs.get(job_id)
+        if job is None:
             return jsonify(error="This operation has expired."), 404
         if request.method == "DELETE":
             if job["state"] == "running":
-                job["cancelled"] = True
-                if job["conn"] is not None:
-                    job["conn"].interrupt()
+                cancel_job(job)
             return "", 204
         response = {key: job[key] for key in ("state", "result", "error") if key in job}
         if job["conn"] is not None and not job["cancelled"]:

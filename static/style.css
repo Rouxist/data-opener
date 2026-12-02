@@ -43,6 +43,23 @@ h2 { font-size: clamp(1.55rem, 3vw, 2.2rem); letter-spacing: -.035em; line-heigh
   padding: .55rem max(1.25rem, calc((100% - 76rem) / 2));
 }
 main { max-width: 78.5rem; margin: auto; padding: 2.4rem 1.25rem 3rem; }
+#dataset-bar {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  margin-bottom: 1.25rem;
+}
+#dataset-tabs { flex: 1; min-width: 0; margin: 0; padding: .25rem; }
+#dataset-tabs button {
+  flex: 0 0 auto;
+  max-width: min(16rem, 70%);
+  border-radius: .45rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#dataset-tabs button[aria-current="true"] { border-color: var(--control-line); }
+#open-another { flex-shrink: 0; }
 #welcome { max-width: 38rem; margin: 2rem auto 0; }
 #welcome > p { margin-top: .6rem; line-height: 1.5; }
 #drop-zone {

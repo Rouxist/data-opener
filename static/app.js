@@ -6,15 +6,13 @@ const pageSize = 200;
 const formatter = new Intl.NumberFormat();
 const tabs = [...document.querySelectorAll("[data-tab]")];
 const filterRows = byId("filter-rows");
+const datasets = new Map();
 
 let source;
-let infoResult = null;
-let filters = [];
+let view;
 let filterRowNumber = 0;
-let rowCount = 20;
-let offset = 0;
-let hasMore = false;
 let busy = false;
+let canSwitchDatasets = false;
 let cancelOperation = null;
 
 async function api(path, method = "GET", data) {
@@ -36,15 +34,17 @@ function showError(message = "") {
 
 function updateControls() {
   for (const control of document.querySelectorAll("main button:not(#cancel), main input, main select")) {
-    control.disabled = busy;
+    const navigation = control.parentElement.id === "dataset-tabs" || control.parentElement.id === "tabs";
+    control.disabled = busy && !(canSwitchDatasets && navigation);
   }
-  if (busy) return;
-  byId("previous").disabled = offset === 0;
-  byId("next").disabled = !hasMore;
+  if (busy || !view) return;
+  byId("previous").disabled = view.offset === 0;
+  byId("next").disabled = !view.preview?.has_more;
 }
 
-function operation(label = "", cancel = null) {
+function operation(label = "", cancel = null, allowSwitching = false) {
   busy = Boolean(label);
+  canSwitchDatasets = allowSwitching;
   cancelOperation = cancel;
   byId("operation").hidden = !busy;
   byId("operation-label").textContent = label;
@@ -72,6 +72,7 @@ byId("cancel").addEventListener("click", async () => {
 });
 
 function chooseTab(name) {
+  view.tab = name;
   for (const button of tabs) {
     const selected = button.dataset.tab === name;
     byId(button.dataset.tab).hidden = !selected;
@@ -113,6 +114,63 @@ function formattedSize(bytes) {
   return new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(bytes) + " " + units[unit];
 }
 
+function renderDatasetTabs() {
+  const buttons = [];
+  for (const dataset of datasets.values()) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = dataset.name;
+    button.title = dataset.name;
+    if (dataset === source) button.setAttribute("aria-current", "true");
+    button.addEventListener("click", () => {
+      if (dataset === source) return;
+      showError();
+      showDataset(dataset);
+      byId("dataset-tabs").querySelector('[aria-current="true"]').focus();
+    });
+    buttons.push(button);
+  }
+  byId("dataset-tabs").replaceChildren(...buttons);
+  byId("dataset-bar").hidden = buttons.length === 0;
+}
+
+function showDataset(dataset) {
+  if (view) {
+    view.drafts = readFilterRows();
+    view.columnSearch = byId("column-search").value;
+  }
+  source = dataset;
+  view = dataset?.view;
+  byId("welcome").hidden = Boolean(view);
+  byId("viewer").hidden = !view;
+  if (view) {
+    byId("row-count").value = view.rowCount;
+    byId("filename").textContent = source.name;
+    byId("file-meta").textContent = `${formattedSize(source.size)} · ${formatter.format(source.columns.length)} columns`;
+    resetFilterRows(view.drafts);
+    byId("column-search").value = view.columnSearch;
+    renderFilterScope();
+    renderPreview();
+    renderInfo();
+    renderDescribe();
+    chooseTab(view.tab);
+  }
+  renderDatasetTabs();
+  updateControls();
+}
+
+byId("open-another").addEventListener("click", () => {
+  const first = datasets.values().next().value;
+  if (first && !first.multiple_datasets) {
+    showError("Restart Data Opener to open multiple files.");
+    return;
+  }
+  showError();
+  showDataset(undefined);
+  byId("path").value = "";
+  byId("path").focus();
+});
+
 async function openFile(file, path) {
   if (busy) return;
   showError();
@@ -127,30 +185,19 @@ async function openFile(file, path) {
       opened = await api("open", "POST", { path });
     }
     if (!opened) return;
-    source = opened;
-    filters = [];
-    offset = 0;
-    rowCount = 20;
-    hasMore = false;
-    byId("row-count").value = rowCount;
-    byId("filename").textContent = source.name;
-    byId("file-meta").textContent = `${formattedSize(source.size)} · ${formatter.format(source.columns.length)} columns`;
-    resetFilterRows();
-    byId("column-search").value = "";
-    byId("filter-scope").hidden = true;
-    byId("preview-table").replaceChildren();
-    byId("pagination").hidden = true;
-    resetStats();
-    chooseTab("preview");
-    byId("welcome").hidden = true;
-    byId("viewer").hidden = false;
-    byId("filename").focus();
+    opened.view = {
+      tab: "preview", drafts: [], filters: [], columnSearch: "",
+      rowCount: 20, offset: 0, preview: null, info: null, describe: null, matchCount: "",
+    };
+    datasets.set(opened.id, opened);
+    showDataset(opened);
   } catch (error) {
     showError(error.message);
     return;
   } finally {
     operation();
   }
+  byId("filename").focus();
   await preview();
 }
 
@@ -194,14 +241,22 @@ byId("close-file").addEventListener("click", async () => {
   operation("Closing file…");
   try {
     await api("dataset/" + source.id, "DELETE");
-    source = undefined;
-    byId("viewer").hidden = true;
-    byId("welcome").hidden = false;
+    const ordered = [...datasets.values()];
+    const index = ordered.indexOf(source);
+    datasets.delete(source.id);
+    showDataset(ordered[index + 1] ?? ordered[index - 1]);
   } catch (error) {
     showError(error.message);
   } finally {
     operation();
-    if (!source) byId("choose-file").focus();
+    byId(source ? "filename" : "path").focus();
+  }
+});
+
+window.addEventListener("pagehide", (event) => {
+  if (event.persisted) return;
+  for (const id of datasets.keys()) {
+    fetch("/api/dataset/" + id, { method: "DELETE", headers: apiHeader, keepalive: true }).catch(() => {});
   }
 });
 
@@ -244,9 +299,13 @@ function renderTable(container, headings, rows, { empty, data = false } = {}) {
 }
 
 function renderInfo() {
+  const result = view.info;
+  byId("count-label").textContent = result
+    ? (view.filters.length ? matchingRows(result.row_count) : displayCount(result.row_count) + " rows")
+    : "Count rows and non-null values on demand.";
   const term = byId("column-search").value.toLowerCase();
   const rows = source.columns
-    .map(({ name, type }, index) => [name, type, infoResult ? displayCount(infoResult.non_null[index]) : "—"])
+    .map(({ name, type }, index) => [name, type, result ? displayCount(result.non_null[index]) : "—"])
     .filter(([name]) => name.toLowerCase().includes(term));
   renderTable(byId("info-table"), ["Column", "Type", "Non-null"], rows,
     { empty: "No matching columns." });
@@ -265,21 +324,24 @@ byId("copy-columns").addEventListener("click", async () => {
   }
 });
 
-function resetStats() {
-  infoResult = null;
-  byId("count-label").textContent = "Count rows and non-null values on demand.";
-  renderInfo();
-  byId("describe-table").replaceChildren();
+function renderDescribe() {
+  if (!view.describe) {
+    byId("describe-table").replaceChildren();
+    return;
+  }
+  renderTable(byId("describe-table"), ["Column", "Count", "Mean", "Std dev", "Min", "25%", "50%", "75%", "Max"],
+    view.describe.summary.map(({ name, values }) => [name, ...values.map((value) => value ?? "—")]),
+    { empty: "This dataset has no numeric columns." });
 }
 
-async function query(action, label, { filters: requestedFilters = filters, ...options } = {}) {
+async function query(action, label, { dataset = source, filters: requestedFilters = dataset.view.filters, ...options } = {}) {
   if (busy) return null;
   showError();
-  operation(label);
+  operation(datasets.size > 1 ? `${dataset.name} · ${label}` : label, null, true);
   try {
     // Older servers accept a single condition and reject an array explicitly.
     const filter = requestedFilters.length > 1 ? requestedFilters : (requestedFilters[0] ?? null);
-    const { id } = await api("jobs", "POST", { dataset: source.id, action, filter, ...options });
+    const { id } = await api("jobs", "POST", { dataset: dataset.id, action, filter, ...options });
     cancelOperation = () => api("jobs/" + id, "DELETE");
     byId("cancel").hidden = false;
     while (true) {
@@ -294,43 +356,69 @@ async function query(action, label, { filters: requestedFilters = filters, ...op
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
   } catch (error) {
-    showError(requestedFilters.length > 1 && error.message === "Provide a valid filter."
+    const message = requestedFilters.length > 1 && error.message === "Provide a valid filter."
       ? "Restart Data Opener to apply multiple filters."
-      : error.message);
+      : error.message;
+    showError(dataset === source ? message : `${dataset.name} · ${message}`);
     return null;
   } finally {
     operation();
   }
 }
 
-async function preview(start = offset, count = rowCount, nextFilters = filters) {
-  const result = await query("preview", "Reading preview…", { offset: start, count, filters: nextFilters });
+function renderFilterScope() {
+  byId("filter-scope").hidden = view.filters.length === 0;
+  byId("filter-summary").textContent = view.filters.map(({ column, operator, value }) => {
+    const symbol = { ">=": "≥", "<=": "≤", "!=": "≠" }[operator] ?? operator;
+    return `${source.columns[column].name} ${symbol} ${JSON.stringify(value)}`;
+  }).join(" AND ");
+  byId("matched-count").textContent = view.matchCount;
+}
+
+function renderPreview() {
+  const { preview: result, offset: start } = view;
   if (!result) {
-    byId("row-count").value = rowCount;
-    return false;
+    byId("preview-table").replaceChildren();
+    byId("pagination").hidden = true;
+    return;
   }
-  if (filters !== nextFilters) {
-    filters = nextFilters;
-    byId("filter-scope").hidden = filters.length === 0;
-    byId("filter-summary").textContent = filters.map(({ column, operator, value }) => {
-      const symbol = { ">=": "≥", "<=": "≤", "!=": "≠" }[operator] ?? operator;
-      return `${source.columns[column].name} ${symbol} ${JSON.stringify(value)}`;
-    }).join(" AND ");
-    byId("matched-count").textContent = "";
-    resetStats();
-  }
-  rowCount = count;
-  byId("row-count").value = count;
-  offset = start;
-  hasMore = result.has_more;
   renderTable(byId("preview-table"), ["Row", ...source.columns.map(({ name }) => name)],
     result.rows.map((row, index) => [formatter.format(start + index + 1), ...row]),
     { empty: "No rows to display.", data: true });
-  byId("pagination").hidden = result.rows.length === 0 && offset === 0;
+  byId("pagination").hidden = result.rows.length === 0 && start === 0;
   byId("row-range").textContent = result.rows.length
     ? `Rows ${formatter.format(start + 1)}–${formatter.format(start + result.rows.length)}`
     : "No more rows";
-  updateControls();
+}
+
+async function preview(start = view.offset, count = view.rowCount, nextFilters = view.filters) {
+  const dataset = source;
+  const target = view;
+  const result = await query("preview", "Reading preview…", { dataset, offset: start, count, filters: nextFilters });
+  if (!result) {
+    if (dataset === source) byId("row-count").value = target.rowCount;
+    return false;
+  }
+  const filtersChanged = target.filters !== nextFilters;
+  if (filtersChanged) {
+    target.filters = nextFilters;
+    target.matchCount = "";
+    target.info = null;
+    target.describe = null;
+  }
+  target.rowCount = count;
+  target.offset = start;
+  target.preview = result;
+  if (dataset === source) {
+    byId("row-count").value = count;
+    if (filtersChanged) {
+      renderFilterScope();
+      renderInfo();
+      renderDescribe();
+    }
+    renderPreview();
+    updateControls();
+  }
   return true;
 }
 
@@ -343,8 +431,8 @@ byId("row-form").addEventListener("submit", (event) => {
 for (const button of document.querySelectorAll("[data-rows]")) {
   button.addEventListener("click", () => preview(0, Number(button.dataset.rows)));
 }
-byId("previous").addEventListener("click", () => preview(Math.max(0, offset - pageSize)));
-byId("next").addEventListener("click", () => preview(offset + pageSize));
+byId("previous").addEventListener("click", () => preview(Math.max(0, view.offset - pageSize)));
+byId("next").addEventListener("click", () => preview(view.offset + pageSize));
 
 function updateFilterRows() {
   const multiple = filterRows.childElementCount > 1;
@@ -357,7 +445,7 @@ function updateFilterRows() {
   });
 }
 
-function addFilterRow() {
+function addFilterRow(draft) {
   const row = byId("filter-template").content.firstElementChild.cloneNode(true);
   const column = row.querySelector("[name=column]");
   column.replaceChildren(new Option("Choose a column", ""),
@@ -367,6 +455,7 @@ function addFilterRow() {
     const control = field.querySelector("select, input");
     control.id = `filter-${control.name}-${filterRowNumber}`;
     field.querySelector("label").htmlFor = control.id;
+    if (draft) control.value = draft[control.name];
   }
   row.querySelector(".remove-filter").addEventListener("click", () => {
     const next = row.nextElementSibling ?? row.previousElementSibling;
@@ -379,47 +468,66 @@ function addFilterRow() {
   return column;
 }
 
-function resetFilterRows() {
+function resetFilterRows(drafts = []) {
   filterRows.replaceChildren();
   filterRowNumber = 0;
-  addFilterRow();
+  for (const draft of drafts) addFilterRow(draft);
+  if (!drafts.length) addFilterRow();
+}
+
+function readFilterRows() {
+  return [...filterRows.children].map((row) => ({
+    column: row.querySelector("[name=column]").value,
+    operator: row.querySelector("[name=operator]").value,
+    value: row.querySelector("[name=value]").value,
+  }));
 }
 
 byId("add-filter").addEventListener("click", () => addFilterRow().focus());
 byId("filter-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const active = [...filterRows.children].map((row) => ({
-    column: Number(row.querySelector("[name=column]").value),
-    operator: row.querySelector("[name=operator]").value,
-    value: row.querySelector("[name=value]").value,
-  }));
-  if (!await preview(0, rowCount, active)) return;
-  chooseTab("preview");
-  byId("matched-count").textContent = "Counting matches…";
-  const result = await query("info", "Counting matching rows…", { count_only: true });
-  byId("matched-count").textContent = result ? matchingRows(result.row_count) : "Match count unavailable";
+  const dataset = source;
+  const target = view;
+  const active = readFilterRows().map((draft) => ({ ...draft, column: Number(draft.column) }));
+  if (!await preview(0, target.rowCount, active)) return;
+  target.tab = "preview";
+  target.matchCount = "Counting matches…";
+  if (dataset === source) {
+    chooseTab("preview");
+    renderFilterScope();
+  }
+  const result = await query("info", "Counting matching rows…", { dataset, count_only: true });
+  target.matchCount = result ? matchingRows(result.row_count) : "Match count unavailable";
+  if (dataset === source) renderFilterScope();
 });
 byId("clear-filter").addEventListener("click", async () => {
-  if (!filters.length || await preview(0, rowCount, [])) {
-    resetFilterRows();
-    chooseTab("preview");
+  const target = view;
+  if (!target.filters.length || await preview(0, target.rowCount, [])) {
+    target.drafts = [];
+    target.tab = "preview";
+    if (target === view) {
+      resetFilterRows();
+      chooseTab("preview");
+    }
   }
 });
 const displayCount = (count) => formatter.format(BigInt(count));
 const matchingRows = (count) => `${displayCount(count)} matching ${count === "1" ? "row" : "rows"}`;
 byId("run-info").addEventListener("click", async () => {
+  const target = view;
   const result = await query("info", "Counting rows and non-null values…");
   if (!result) return;
-  infoResult = result;
-  const label = filters.length ? matchingRows(result.row_count) : displayCount(result.row_count) + " rows";
-  byId("count-label").textContent = label;
-  if (filters.length) byId("matched-count").textContent = label;
-  renderInfo();
+  target.info = result;
+  if (target.filters.length) target.matchCount = matchingRows(result.row_count);
+  if (target === view) {
+    renderFilterScope();
+    renderInfo();
+  }
 });
 byId("run-describe").addEventListener("click", async () => {
+  const target = view;
   const result = await query("describe", "Calculating summary statistics…");
   if (!result) return;
-  renderTable(byId("describe-table"), ["Column", "Count", "Mean", "Std dev", "Min", "25%", "50%", "75%", "Max"],
-    result.summary.map(({ name, values }) => [name, ...values.map((value) => value ?? "—")]),
-    { empty: "This dataset has no numeric columns." });
+  target.describe = result;
+  if (target === view) renderDescribe();
 });
