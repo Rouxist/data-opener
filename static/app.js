@@ -14,12 +14,15 @@ let filterRowNumber = 0;
 let busy = false;
 let canSwitchDatasets = false;
 let cancelOperation = null;
+let savedTabs = [];
+let sessionRequest = 0;
 
 async function api(path, method = "GET", data) {
   const headers = { ...apiHeader };
   if (data !== undefined) headers["Content-Type"] = "application/json";
   const response = await fetch("/api/" + path, {
     method, headers, body: data === undefined ? undefined : JSON.stringify(data),
+    keepalive: path === "session" && method === "PUT",
   });
   if (response.status === 204) return;
   const payload = await response.json().catch(() => ({}));
@@ -123,16 +126,98 @@ function renderDatasetTabs() {
     button.title = dataset.name;
     if (dataset === source) button.setAttribute("aria-current", "true");
     button.addEventListener("click", () => {
-      if (dataset === source) return;
+      if (dataset === source) {
+        if (!busy && !view.preview) preview();
+        return;
+      }
       showError();
       showDataset(dataset);
       byId("dataset-tabs").querySelector('[aria-current="true"]').focus();
+      if (!busy && !view.preview) preview();
     });
     buttons.push(button);
   }
   byId("dataset-tabs").replaceChildren(...buttons);
   byId("dataset-bar").hidden = buttons.length === 0;
 }
+
+async function refreshSavedTabs() {
+  const request = ++sessionRequest;
+  byId("saved-tabs").hidden = true;
+  if (datasets.size) return;
+  try {
+    const { tabs } = await api("session");
+    if (request !== sessionRequest || datasets.size) return;
+    savedTabs = tabs;
+    const rows = tabs.map(({ name, path }) => {
+      const row = document.createElement("li");
+      const title = document.createElement("strong");
+      title.textContent = name;
+      const location = document.createElement("p");
+      location.className = "muted";
+      location.textContent = path ?? "Select the original file again to reopen this tab.";
+      row.append(title, location);
+      return row;
+    });
+    byId("saved-tabs-list").replaceChildren(...rows);
+    byId("restore-tabs").hidden = !tabs.some(({ path }) => path);
+    byId("saved-tabs").hidden = rows.length === 0;
+  } catch {
+    if (request === sessionRequest) savedTabs = [];
+  }
+}
+
+async function saveTabSession() {
+  try {
+    await api("session", "PUT", { datasets: [...datasets.keys()] });
+    return "";
+  } catch {
+    return "Could not save the open tabs.";
+  }
+}
+
+function addDataset(opened) {
+  opened.view = {
+    tab: "preview", drafts: [], filters: [], columnSearch: "",
+    rowCount: 20, offset: 0, preview: null, info: null, describe: null, matchCount: "",
+  };
+  datasets.set(opened.id, opened);
+}
+
+byId("restore-tabs").addEventListener("click", async () => {
+  if (busy || datasets.size) return;
+  showError();
+  operation("Restoring saved tabs…");
+  const unavailable = [];
+  const needsSelection = savedTabs.filter(({ path }) => !path).map(({ name }) => name);
+  let saveError = "";
+  try {
+    for (const { name, path } of savedTabs) {
+      if (!path) continue;
+      try {
+        addDataset(await api("open", "POST", { path }));
+      } catch {
+        unavailable.push(name);
+      }
+    }
+    if (datasets.size) {
+      showDataset(datasets.values().next().value);
+      saveError = await saveTabSession();
+    }
+  } finally {
+    operation();
+  }
+  if (source) {
+    byId("filename").focus();
+    await preview();
+  }
+  const messages = [
+    unavailable.length && `Could not reopen ${unavailable.join(", ")}.`,
+    needsSelection.length && `Select the original file again for ${needsSelection.join(", ")}.`,
+    saveError,
+  ].filter(Boolean);
+  if (messages.length) showError([byId("error").textContent, ...messages].filter(Boolean).join(" "));
+});
 
 function showDataset(dataset) {
   if (view) {
@@ -154,6 +239,8 @@ function showDataset(dataset) {
     renderInfo();
     renderDescribe();
     chooseTab(view.tab);
+  } else {
+    refreshSavedTabs();
   }
   renderDatasetTabs();
   updateControls();
@@ -174,6 +261,7 @@ byId("open-another").addEventListener("click", () => {
 async function openFile(file, path) {
   if (busy) return;
   showError();
+  let saveError = "";
   try {
     let opened;
     if (file) {
@@ -185,12 +273,9 @@ async function openFile(file, path) {
       opened = await api("open", "POST", { path });
     }
     if (!opened) return;
-    opened.view = {
-      tab: "preview", drafts: [], filters: [], columnSearch: "",
-      rowCount: 20, offset: 0, preview: null, info: null, describe: null, matchCount: "",
-    };
-    datasets.set(opened.id, opened);
+    addDataset(opened);
     showDataset(opened);
+    if (opened.tab_sessions) saveError = await saveTabSession();
   } catch (error) {
     showError(error.message);
     return;
@@ -199,6 +284,7 @@ async function openFile(file, path) {
   }
   byId("filename").focus();
   await preview();
+  if (saveError) showError([byId("error").textContent, saveError].filter(Boolean).join(" "));
 }
 
 byId("choose-file").addEventListener("click", () => byId("file-input").click());
@@ -244,7 +330,9 @@ byId("close-file").addEventListener("click", async () => {
     const ordered = [...datasets.values()];
     const index = ordered.indexOf(source);
     datasets.delete(source.id);
+    const saveError = source.tab_sessions ? await saveTabSession() : "";
     showDataset(ordered[index + 1] ?? ordered[index - 1]);
+    if (saveError) showError(saveError);
   } catch (error) {
     showError(error.message);
   } finally {
@@ -378,7 +466,7 @@ function renderFilterScope() {
 function renderPreview() {
   const { preview: result, offset: start } = view;
   if (!result) {
-    byId("preview-table").replaceChildren();
+    renderTable(byId("preview-table"), [], [], { empty: "Use Show rows to load the preview." });
     byId("pagination").hidden = true;
     return;
   }
@@ -531,3 +619,5 @@ byId("run-describe").addEventListener("click", async () => {
   target.describe = result;
   if (target === view) renderDescribe();
 });
+
+refreshSavedTabs();

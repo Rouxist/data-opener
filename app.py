@@ -3,7 +3,8 @@ import json
 import math
 import re
 import shutil
-from contextlib import contextmanager
+import sqlite3
+from contextlib import closing, contextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,6 +18,7 @@ from flask import Flask, abort, jsonify, request
 app = Flask(__name__, static_folder="static")
 app.config["TRUSTED_HOSTS"] = ["127.0.0.1", "localhost"]
 PAGE_SIZE = 200
+session_path = Path(__file__).resolve().parent / ".data-opener" / "history.sqlite3"
 FORMATS = {".csv": "read_csv", ".parquet": "read_parquet"}
 FILTER_OPERATORS = {"=", ">", "<", ">=", "<=", "!="}
 NUMERIC = {
@@ -214,6 +216,45 @@ def discard(source):
         source["path"].unlink(missing_ok=True)
 
 
+@app.route("/api/session", methods=["GET", "PUT"])
+def tab_session():
+    tabs = []
+    if request.method == "PUT":
+        payload = request.get_json()
+        ids = payload.get("datasets") if isinstance(payload, dict) else None
+        if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
+            raise ValueError("Provide a list of open dataset IDs.")
+        with lock:
+            for dataset_id in ids:
+                source = datasets.get(dataset_id)
+                if source is None:
+                    return jsonify(error="An open tab has expired."), 409
+                path = None if source["temporary"] else str(source["path"])
+                tabs.append({"name": source["name"], "path": path})
+    try:
+        if request.method == "PUT":
+            session_path.parent.mkdir(mode=0o700, exist_ok=True)
+            with closing(sqlite3.connect(session_path)) as db, db:
+                db.execute("PRAGMA secure_delete = ON")
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("CREATE TABLE IF NOT EXISTS tab_session (id INTEGER PRIMARY KEY, tabs TEXT NOT NULL)")
+                db.execute("DROP TABLE IF EXISTS recent_files")
+                db.execute("INSERT OR REPLACE INTO tab_session VALUES (1, ?)", (json.dumps(tabs),))
+        elif session_path.is_file():
+            with closing(sqlite3.connect(session_path)) as db:
+                exists = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tab_session'").fetchone()
+                if exists:
+                    saved = db.execute("SELECT tabs FROM tab_session WHERE id = 1").fetchone()
+                    if saved:
+                        tabs = json.loads(saved[0])
+    except (OSError, sqlite3.Error):
+        app.logger.exception("Could not access the saved tab session")
+        return jsonify(error="Could not access the saved tabs."), 500
+    response = jsonify(tabs=tabs)
+    response.cache_control.no_store = True
+    return response
+
+
 @app.post("/api/open")
 def open_file():
     payload = request.get_json()
@@ -228,7 +269,7 @@ def open_file():
 
 @app.put("/api/upload")
 def upload_file():
-    name = request.args.get("name", "")
+    name = Path(request.args.get("name", "")).name
     suffix = Path(name).suffix.lower()
     if suffix not in FORMATS:
         raise ValueError("Choose a CSV or Parquet file.")
@@ -251,8 +292,8 @@ def install_dataset(path, name, temporary):
     size = path.stat().st_size
     dataset_id = uuid4().hex
     with lock:
-        datasets[dataset_id] = {"path": path, "temporary": temporary, "columns": columns, "job": None}
-    return jsonify(id=dataset_id, name=name, size=size, columns=columns, multiple_datasets=True)
+        datasets[dataset_id] = {"name": name, "path": path, "temporary": temporary, "columns": columns, "job": None}
+    return jsonify(id=dataset_id, name=name, size=size, columns=columns, multiple_datasets=True, tab_sessions=True)
 
 
 @app.delete("/api/dataset/<dataset_id>")
