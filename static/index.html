@@ -55,7 +55,7 @@
       <div class="file-header">
         <div class="file-meta">
           <h2 id="filename" tabindex="-1"></h2>
-          <p id="file-meta" class="muted"></p>
+          <p id="file-meta" class="muted" aria-live="polite"></p>
         </div>
         <button id="close-file" type="button">Close file</button>
       </div>
@@ -96,6 +96,7 @@
           <button class="remove-filter" type="button">Remove</button>
         </div>
       </template>
+      <p id="restore-notice" class="muted" role="status" hidden></p>
       <p id="filter-scope" class="scope" hidden>
         <span id="filter-summary"></span>
         <strong id="matched-count" role="status"></strong>

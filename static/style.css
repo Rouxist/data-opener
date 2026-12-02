@@ -111,6 +111,7 @@ label { font-weight: 600; font-size: .875rem; }
 #saved-tabs-list li { padding: .55rem 0; overflow-wrap: anywhere; }
 #saved-tabs-list li + li { border-top: 1px solid var(--line); }
 #saved-tabs-list li p { font-size: .875rem; margin-top: .15rem; }
+#saved-tabs-list li button { margin-inline-start: .75rem; }
 .input-group, .toolbar, .file-header, #row-form {
   display: flex;
   gap: .55rem;
@@ -135,6 +136,7 @@ label { font-weight: 600; font-size: .875rem; }
 .filter-row + .filter-row { margin-top: .65rem; }
 .filter-actions { align-items: center; margin-top: .85rem; }
 #filter-match { font-size: .875rem; }
+#restore-notice { font-size: .875rem; margin-top: .65rem; }
 .field { display: grid; gap: .35rem; flex: 1 1 10rem; min-width: 0; }
 .field input, .field select { width: 100%; min-width: 0; height: 2.6rem; }
 .select-field { position: relative; min-width: 0; }

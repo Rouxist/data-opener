@@ -16,13 +16,16 @@ let canSwitchDatasets = false;
 let cancelOperation = null;
 let savedTabs = [];
 let sessionRequest = 0;
+let sessionWrite = Promise.resolve("");
+let reselectTab;
 
 async function api(path, method = "GET", data) {
   const headers = { ...apiHeader };
   if (data !== undefined) headers["Content-Type"] = "application/json";
+  const body = data === undefined ? undefined : JSON.stringify(data);
   const response = await fetch("/api/" + path, {
-    method, headers, body: data === undefined ? undefined : JSON.stringify(data),
-    keepalive: path === "session" && method === "PUT",
+    method, headers, body,
+    keepalive: path === "session" && method === "PUT" && body.length < 16000,
   });
   if (response.status === 204) return;
   const payload = await response.json().catch(() => ({}));
@@ -84,7 +87,11 @@ function chooseTab(name) {
   }
 }
 
-for (const button of tabs) button.addEventListener("click", () => chooseTab(button.dataset.tab));
+for (const button of tabs) button.addEventListener("click", () => {
+  if (view.tab === button.dataset.tab) return;
+  chooseTab(button.dataset.tab);
+  saveViewSettings(source);
+});
 
 function upload(file, xhr) {
   return new Promise((resolve, reject) => {
@@ -117,6 +124,15 @@ function formattedSize(bytes) {
   return new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(bytes) + " " + units[unit];
 }
 
+function renderFileMeta() {
+  const metadata = [
+    formattedSize(source.size),
+    `${formatter.format(source.columns.length)} ${source.columns.length === 1 ? "column" : "columns"}`,
+    view.totalRowLabel,
+  ];
+  byId("file-meta").textContent = metadata.filter(Boolean).join(" · ");
+}
+
 function renderDatasetTabs() {
   const buttons = [];
   for (const dataset of datasets.values()) {
@@ -127,13 +143,13 @@ function renderDatasetTabs() {
     if (dataset === source) button.setAttribute("aria-current", "true");
     button.addEventListener("click", () => {
       if (dataset === source) {
-        if (!busy && !view.preview) preview();
+        if (!busy && !view.preview) loadPreview(dataset);
         return;
       }
       showError();
       showDataset(dataset);
       byId("dataset-tabs").querySelector('[aria-current="true"]').focus();
-      if (!busy && !view.preview) preview();
+      if (!busy && !view.preview) loadPreview(dataset);
     });
     buttons.push(button);
   }
@@ -144,42 +160,77 @@ function renderDatasetTabs() {
 async function refreshSavedTabs() {
   const request = ++sessionRequest;
   byId("saved-tabs").hidden = true;
-  if (datasets.size) return;
-  try {
-    const { tabs } = await api("session");
-    if (request !== sessionRequest || datasets.size) return;
-    savedTabs = tabs;
-    const rows = tabs.map(({ name, path }) => {
-      const row = document.createElement("li");
-      const title = document.createElement("strong");
-      title.textContent = name;
+  if (!datasets.size) {
+    try {
+      const { tabs } = await api("session");
+      if (request !== sessionRequest || datasets.size) return;
+      savedTabs = tabs;
+    } catch {
+      if (request !== sessionRequest) return;
+      savedTabs = [];
+    }
+  }
+  const entries = datasets.size ? savedTabs.filter(({ path }) => !path) : savedTabs;
+  const rows = entries.map((entry) => {
+    const { name, path } = entry;
+    const row = document.createElement("li");
+    const title = document.createElement("strong");
+    title.textContent = name;
+    row.append(title);
+    if (path) {
       const location = document.createElement("p");
       location.className = "muted";
-      location.textContent = path ?? "Select the original file again to reopen this tab.";
-      row.append(title, location);
-      return row;
-    });
-    byId("saved-tabs-list").replaceChildren(...rows);
-    byId("restore-tabs").hidden = !tabs.some(({ path }) => path);
-    byId("saved-tabs").hidden = rows.length === 0;
-  } catch {
-    if (request === sessionRequest) savedTabs = [];
-  }
+      location.textContent = path;
+      row.append(location);
+    } else {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = "Choose again";
+      button.setAttribute("aria-label", `Choose again: ${name}`);
+      button.disabled = busy;
+      button.addEventListener("click", () => {
+        reselectTab = entry;
+        byId("file-input").click();
+      });
+      row.append(button);
+    }
+    return row;
+  });
+  byId("saved-tabs-list").replaceChildren(...rows);
+  byId("restore-tabs").hidden = !entries.some(({ path }) => path);
+  byId("saved-tabs").hidden = rows.length === 0;
 }
 
-async function saveTabSession() {
-  try {
-    await api("session", "PUT", { datasets: [...datasets.keys()] });
-    return "";
-  } catch {
-    return "Could not save the open tabs.";
-  }
+function saveTabSession() {
+  const settings = Object.fromEntries([...datasets].map(([id, { view }]) => [id, {
+    row_count: view.rowCount, offset: view.offset, view: view.tab, filters: view.filters,
+  }]));
+  const snapshot = { datasets: [...datasets.keys()], settings };
+  sessionWrite = sessionWrite.then(() => api("session", "PUT", snapshot))
+    .then(() => "", () => "Could not save the open tabs and query settings.");
+  return sessionWrite;
 }
 
-function addDataset(opened) {
+async function saveViewSettings(dataset) {
+  if (!dataset.tab_sessions) return;
+  const error = await saveTabSession();
+  if (error) showError(error);
+}
+
+function addDataset(opened, settings = {}) {
+  const savedFilters = settings.filters ?? [];
+  const filters = savedFilters.map(({ name, type, operator, value }) => ({
+    column: opened.columns.findIndex((column) => column.name === name && column.type === type),
+    operator, value,
+  }));
+  const schemaChanged = filters.some(({ column }) => column === -1);
+  const restoredFilters = schemaChanged ? [] : filters;
+  const rowCount = settings.row_count ?? 20;
   opened.view = {
-    tab: "preview", drafts: [], filters: [], columnSearch: "",
-    rowCount: 20, offset: 0, preview: null, info: null, describe: null, matchCount: "",
+    tab: settings.view ?? "preview", drafts: restoredFilters, filters: restoredFilters, columnSearch: "",
+    rowCount, offset: schemaChanged ? 0 : (settings.offset ?? 0),
+    preview: null, info: null, describe: null, matchCount: "", totalRowLabel: "",
+    restoreNotice: schemaChanged ? "Saved filters could not be restored because a filter column changed." : "",
   };
   datasets.set(opened.id, opened);
 }
@@ -192,10 +243,10 @@ byId("restore-tabs").addEventListener("click", async () => {
   const needsSelection = savedTabs.filter(({ path }) => !path).map(({ name }) => name);
   let saveError = "";
   try {
-    for (const { name, path } of savedTabs) {
+    for (const { name, path, settings } of savedTabs) {
       if (!path) continue;
       try {
-        addDataset(await api("open", "POST", { path }));
+        addDataset(await api("open", "POST", { path }), settings);
       } catch {
         unavailable.push(name);
       }
@@ -209,11 +260,11 @@ byId("restore-tabs").addEventListener("click", async () => {
   }
   if (source) {
     byId("filename").focus();
-    await preview();
+    await loadPreview(source);
   }
   const messages = [
     unavailable.length && `Could not reopen ${unavailable.join(", ")}.`,
-    needsSelection.length && `Select the original file again for ${needsSelection.join(", ")}.`,
+    needsSelection.length && `Use + Open file, then Choose again for ${needsSelection.join(", ")}.`,
     saveError,
   ].filter(Boolean);
   if (messages.length) showError([byId("error").textContent, ...messages].filter(Boolean).join(" "));
@@ -231,7 +282,7 @@ function showDataset(dataset) {
   if (view) {
     byId("row-count").value = view.rowCount;
     byId("filename").textContent = source.name;
-    byId("file-meta").textContent = `${formattedSize(source.size)} · ${formatter.format(source.columns.length)} columns`;
+    renderFileMeta();
     resetFilterRows(view.drafts);
     byId("column-search").value = view.columnSearch;
     renderFilterScope();
@@ -258,7 +309,7 @@ byId("open-another").addEventListener("click", () => {
   byId("path").focus();
 });
 
-async function openFile(file, path) {
+async function openFile(file, path, savedTab) {
   if (busy) return;
   showError();
   let saveError = "";
@@ -273,7 +324,8 @@ async function openFile(file, path) {
       opened = await api("open", "POST", { path });
     }
     if (!opened) return;
-    addDataset(opened);
+    addDataset(opened, savedTab?.settings);
+    if (savedTab) savedTabs = savedTabs.filter((entry) => entry !== savedTab);
     showDataset(opened);
     if (opened.tab_sessions) saveError = await saveTabSession();
   } catch (error) {
@@ -283,15 +335,24 @@ async function openFile(file, path) {
     operation();
   }
   byId("filename").focus();
-  await preview();
+  await loadPreview(source);
   if (saveError) showError([byId("error").textContent, saveError].filter(Boolean).join(" "));
 }
 
-byId("choose-file").addEventListener("click", () => byId("file-input").click());
+byId("choose-file").addEventListener("click", () => {
+  reselectTab = undefined;
+  byId("file-input").click();
+});
 byId("file-input").addEventListener("change", (event) => {
   const file = event.target.files[0];
+  const savedTab = reselectTab;
+  reselectTab = undefined;
   event.target.value = "";
-  if (file) openFile(file);
+  if (file && savedTab && file.name !== savedTab.name) {
+    showError(`Choose ${savedTab.name} to restore its saved settings.`);
+    return;
+  }
+  if (file) openFile(file, null, savedTab);
 });
 byId("path-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -326,6 +387,7 @@ byId("close-file").addEventListener("click", async () => {
   showError();
   operation("Closing file…");
   try {
+    await sessionWrite;
     await api("dataset/" + source.id, "DELETE");
     const ordered = [...datasets.values()];
     const index = ordered.indexOf(source);
@@ -455,6 +517,8 @@ async function query(action, label, { dataset = source, filters: requestedFilter
 }
 
 function renderFilterScope() {
+  byId("restore-notice").textContent = view.restoreNotice;
+  byId("restore-notice").hidden = !view.restoreNotice;
   byId("filter-scope").hidden = view.filters.length === 0;
   byId("filter-summary").textContent = view.filters.map(({ column, operator, value }) => {
     const symbol = { ">=": "≥", "<=": "≤", "!=": "≠" }[operator] ?? operator;
@@ -479,20 +543,21 @@ function renderPreview() {
     : "No more rows";
 }
 
-async function preview(start = view.offset, count = view.rowCount, nextFilters = view.filters) {
-  const dataset = source;
-  const target = view;
+async function preview(start = view.offset, count = view.rowCount, nextFilters = view.filters, dataset = source) {
+  const target = dataset.view;
   const result = await query("preview", "Reading preview…", { dataset, offset: start, count, filters: nextFilters });
   if (!result) {
     if (dataset === source) byId("row-count").value = target.rowCount;
     return false;
   }
   const filtersChanged = target.filters !== nextFilters;
+  const pageChanged = target.rowCount !== count || target.offset !== start;
   if (filtersChanged) {
     target.filters = nextFilters;
     target.matchCount = "";
     target.info = null;
     target.describe = null;
+    target.restoreNotice = "";
   }
   target.rowCount = count;
   target.offset = start;
@@ -507,7 +572,36 @@ async function preview(start = view.offset, count = view.rowCount, nextFilters =
     renderPreview();
     updateControls();
   }
+  if (pageChanged && !filtersChanged) saveViewSettings(dataset);
+  if (!target.totalRowLabel) await countTotalRows(dataset);
   return true;
+}
+
+async function countTotalRows(dataset) {
+  const target = dataset.view;
+  target.totalRowLabel = "Counting rows…";
+  if (dataset === source) renderFileMeta();
+  const result = await query("info", "Counting total rows…", { dataset, filters: [], count_only: true });
+  target.totalRowLabel = result ? totalRows(result.row_count) : "Row count unavailable";
+  if (dataset === source) renderFileMeta();
+}
+
+async function countMatches(dataset) {
+  const target = dataset.view;
+  target.matchCount = "Counting matches…";
+  if (dataset === source) renderFilterScope();
+  const result = await query("info", "Counting matching rows…", { dataset, count_only: true });
+  target.matchCount = result ? matchingRows(result.row_count) : "Match count unavailable";
+  if (dataset === source) renderFilterScope();
+}
+
+async function loadPreview(dataset) {
+  const target = dataset.view;
+  if (!await preview(target.offset, target.rowCount, target.filters, dataset)) return;
+  if (target.offset && !target.preview.rows.length) {
+    if (!await preview(0, target.rowCount, target.filters, dataset)) return;
+  }
+  if (target.filters.length && !target.matchCount) await countMatches(dataset);
 }
 
 byId("row-form").addEventListener("submit", (event) => {
@@ -579,16 +673,12 @@ byId("filter-form").addEventListener("submit", async (event) => {
   const active = readFilterRows().map((draft) => ({ ...draft, column: Number(draft.column) }));
   if (!await preview(0, target.rowCount, active)) return;
   target.tab = "preview";
-  target.matchCount = "Counting matches…";
-  if (dataset === source) {
-    chooseTab("preview");
-    renderFilterScope();
-  }
-  const result = await query("info", "Counting matching rows…", { dataset, count_only: true });
-  target.matchCount = result ? matchingRows(result.row_count) : "Match count unavailable";
-  if (dataset === source) renderFilterScope();
+  if (dataset === source) chooseTab("preview");
+  saveViewSettings(dataset);
+  await countMatches(dataset);
 });
 byId("clear-filter").addEventListener("click", async () => {
+  const dataset = source;
   const target = view;
   if (!target.filters.length || await preview(0, target.rowCount, [])) {
     target.drafts = [];
@@ -597,9 +687,11 @@ byId("clear-filter").addEventListener("click", async () => {
       resetFilterRows();
       chooseTab("preview");
     }
+    saveViewSettings(dataset);
   }
 });
 const displayCount = (count) => formatter.format(BigInt(count));
+const totalRows = (count) => `${displayCount(count)} ${count === "1" ? "row" : "rows"}`;
 const matchingRows = (count) => `${displayCount(count)} matching ${count === "1" ? "row" : "rows"}`;
 byId("run-info").addEventListener("click", async () => {
   const target = view;
@@ -607,7 +699,9 @@ byId("run-info").addEventListener("click", async () => {
   if (!result) return;
   target.info = result;
   if (target.filters.length) target.matchCount = matchingRows(result.row_count);
+  else target.totalRowLabel = totalRows(result.row_count);
   if (target === view) {
+    renderFileMeta();
     renderFilterScope();
     renderInfo();
   }

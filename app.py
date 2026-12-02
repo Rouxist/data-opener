@@ -216,6 +216,33 @@ def discard(source):
         source["path"].unlink(missing_ok=True)
 
 
+def tab_settings(source, settings):
+    if not isinstance(settings, dict):
+        raise ValueError("Provide valid tab settings.")
+    row_count = settings.get("row_count", 20)
+    offset = settings.get("offset", 0)
+    view = settings.get("view", "preview")
+    filters = settings.get("filters", [])
+    if (type(offset) is not int or type(row_count) is not int
+            or not 0 <= offset < row_count < 2**53 or offset % PAGE_SIZE
+            or view not in ("preview", "info", "describe") or not isinstance(filters, list)):
+        raise ValueError("Provide valid tab settings.")
+    saved_filters = []
+    for active in filters:
+        if not isinstance(active, dict):
+            raise ValueError("Provide valid saved filters.")
+        index = active.get("column")
+        operator = active.get("operator")
+        value = active.get("value")
+        if (type(index) is not int or not 0 <= index < len(source["columns"])
+                or not isinstance(operator, str) or operator not in FILTER_OPERATORS
+                or not isinstance(value, str)):
+            raise ValueError("Provide valid saved filters.")
+        column = source["columns"][index]
+        saved_filters.append({"name": column["name"], "type": column["type"], "operator": operator, "value": value})
+    return {"row_count": row_count, "offset": offset, "view": view, "filters": saved_filters}
+
+
 @app.route("/api/session", methods=["GET", "PUT"])
 def tab_session():
     tabs = []
@@ -224,13 +251,19 @@ def tab_session():
         ids = payload.get("datasets") if isinstance(payload, dict) else None
         if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
             raise ValueError("Provide a list of open dataset IDs.")
+        settings = payload.get("settings", {})
+        if not isinstance(settings, dict):
+            raise ValueError("Provide valid tab settings.")
         with lock:
             for dataset_id in ids:
                 source = datasets.get(dataset_id)
                 if source is None:
                     return jsonify(error="An open tab has expired."), 409
                 path = None if source["temporary"] else str(source["path"])
-                tabs.append({"name": source["name"], "path": path})
+                tab = {"name": source["name"], "path": path}
+                if dataset_id in settings:
+                    tab["settings"] = tab_settings(source, settings[dataset_id])
+                tabs.append(tab)
     try:
         if request.method == "PUT":
             session_path.parent.mkdir(mode=0o700, exist_ok=True)
